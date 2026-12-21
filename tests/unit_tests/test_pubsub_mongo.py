@@ -5,6 +5,7 @@
 
 """Unit tests for the MongoDB-backed Pub/Sub Redis connection handling"""
 
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -23,6 +24,105 @@ def mongo_pubsub(mocker):
     # Keep-alive timer is irrelevant here and needs a running loop thread
     mocker.patch.object(pubsub, "_start_keep_alive_timer")
     return pubsub
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redis_value,last_ack,events,expected",
+    [
+        (None, None, {}, 0),
+        (3, 64, {"node": 17, "other": 42}, 64),
+        (None, 7, {"node": 17, "other": 42, "expired": None}, 42),
+        (75, 64, {"node": 17}, 75),
+    ],
+)
+async def test_sequence_floor(
+    mongo_pubsub, mocker, redis_value, last_ack, events, expected
+):
+    """An offset can outlive its event. Redis can be missing, stale or ahead."""
+    p = mongo_pubsub
+    states, history = AsyncMock(), AsyncMock()
+    p._mongo_db = {
+        p.SUBSCRIBER_STATE_COLLECTION: states,
+        p.EVENT_HISTORY_COLLECTION: history,
+    }
+    states.find_one.return_value = (
+        {"last_event_id": last_ack} if last_ack else None
+    )
+    history.distinct.return_value = list(events)
+
+    def latest(query, fields, *, sort):
+        assert sort == [("sequence_id", -1)]
+        last = events[query["channel"]]
+        return {"sequence_id": last} if last else None
+
+    history.find_one.side_effect = latest
+    if redis_value is not None:
+        await p._redis.set(p.EVENT_SEQ_KEY, redis_value)
+    mocker.patch.object(p, "_migrate_eventhistory_if_needed")
+    mocker.patch.object(p, "_ensure_indexes")
+    await p._init()
+    assert int(await p._redis.get(p.EVENT_SEQ_KEY)) == expected
+    assert await p._get_next_event_id() == expected + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_to", [None, 0])
+async def test_idle_publisher_after_reset(mongo_pubsub, mocker, reset_to):
+    """Another publisher stored event 1 while this worker was idle."""
+    p = mongo_pubsub
+    durable = mocker.patch.object(p, "_durable_sequence_floor", return_value=0)
+    assert await p._recover_event_sequence() == 0
+    durable.return_value = await p._redis.incr(p.EVENT_SEQ_KEY)
+    if reset_to is None:
+        await p._redis.delete(p.EVENT_SEQ_KEY)
+    else:
+        await p._redis.set(p.EVENT_SEQ_KEY, reset_to)
+    assert await p._get_next_event_id() == 2
+
+
+@pytest.mark.asyncio
+async def test_recover_reset_counter(mongo_pubsub, mocker):
+    """Handle counter loss with the API running, including new subscribers."""
+    p = mongo_pubsub
+    mocker.patch.object(p, "_durable_sequence_floor", return_value=500)
+    await p._recover_event_sequence()
+    assert await p._get_next_event_id() == 501
+    await p._redis.delete(p.EVENT_SEQ_KEY)
+    assert await p._current_event_id() == 501
+    await p._redis.set(p.EVENT_SEQ_KEY, 5)
+    ids = await asyncio.gather(*(p._get_next_event_id() for _ in range(12)))
+    assert len(set(ids)) == 12 and min(ids) > 501
+
+
+@pytest.mark.asyncio
+async def test_racing_writer_never_rewound(mongo_pubsub, mocker):
+    """Another worker advances the counter between WATCH and EXEC."""
+    p = mongo_pubsub
+    mocker.patch.object(p, "_durable_sequence_floor", return_value=800)
+    original = p._redis.pipeline
+    pipe = original()
+    execute = pipe.execute
+
+    async def racing_execute():
+        await p._redis.set(p.EVENT_SEQ_KEY, 900)
+        return await execute()
+
+    mocker.patch.object(pipe, "execute", side_effect=racing_execute)
+    mocker.patch.object(p._redis, "pipeline", side_effect=[pipe, original()])
+    assert await p._recover_event_sequence() == 900
+    assert await p._get_next_event_id() == 901
+
+
+@pytest.mark.asyncio
+async def test_continual_redis_resets_abort(mongo_pubsub, mocker):
+    """Repeated rollback must fail rather than emit an old sequence."""
+    p = mongo_pubsub
+    mocker.patch.object(p, "_durable_sequence_floor", return_value=10)
+    await p._recover_event_sequence()
+    mocker.patch.object(p._redis, "incr", new=AsyncMock(return_value=1))
+    with pytest.raises(RuntimeError, match="keeps regressing"):
+        await p._get_next_event_id()
 
 
 @pytest.mark.asyncio
