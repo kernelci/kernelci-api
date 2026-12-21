@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from pymongo import ASCENDING, AsyncMongoClient, WriteConcern
 from redis import asyncio as aioredis
+from redis.exceptions import WatchError
 
 from .config import PubSubSettings
 from .models import SubscriberState, Subscription, SubscriptionStats
@@ -103,14 +104,16 @@ class PubSub:
         self._subscriptions: Dict[int, Dict[str, Any]] = {}
         self._channels = set()
         self._lock = asyncio.Lock()
+        self._sequence_lock = asyncio.Lock()
+        self._sequence_floor = 0
         self._keep_alive_timer = None
 
     async def _init(self):
         """Initialize Redis and MongoDB resources"""
         await self._redis.setnx(self.ID_KEY, 0)
-        await self._redis.setnx(self.EVENT_SEQ_KEY, 0)
         await self._migrate_eventhistory_if_needed()
         await self._ensure_indexes()
+        await self._recover_event_sequence()
 
     async def _migrate_eventhistory_if_needed(self):
         """Detect old eventhistory format and migrate if needed
@@ -268,9 +271,69 @@ class PubSub:
                 for channel in sub["redis_sub"].channels.keys():
                     self._channels.add(channel.decode())
 
+    async def _durable_sequence_floor(self) -> int:
+        """Include expired events still acknowledged by durable subscribers."""
+        events = self._mongo_db[self.EVENT_HISTORY_COLLECTION]
+        states = self._mongo_db[self.SUBSCRIBER_STATE_COLLECTION]
+        latest = await states.find_one(
+            {}, {"last_event_id": 1}, sort=[("last_event_id", -1)]
+        )
+        floor = (latest or {}).get("last_event_id") or 0
+        # Use the existing (channel, sequence_id) index. Sorting the entire
+        # history by sequence_id would scan a week of events on every start.
+        for channel in await events.distinct("channel"):
+            event = await events.find_one(
+                {"channel": channel},
+                {"sequence_id": 1, "_id": 0},
+                sort=[("sequence_id", -1)],
+            )
+            floor = max(floor, (event or {}).get("sequence_id") or 0)
+        return floor
+
+    async def _recover_event_sequence(self) -> int:
+        """Raise a missing or stale Redis counter without rewinding a writer."""
+        async with self._sequence_lock:
+            durable = await self._durable_sequence_floor()
+            for _ in range(8):
+                try:
+                    async with self._redis.pipeline() as pipe:
+                        await pipe.watch(self.EVENT_SEQ_KEY)
+                        value = await pipe.get(self.EVENT_SEQ_KEY)
+                        floor = max(self._sequence_floor, durable)
+                        if value is None or int(value) < floor:
+                            pipe.multi()
+                            pipe.set(self.EVENT_SEQ_KEY, floor)
+                            await pipe.execute()
+                            logger.info("Restored event counter to %d", floor)
+                        else:
+                            floor = int(value)
+                        self._sequence_floor = max(self._sequence_floor, floor)
+                        return self._sequence_floor
+                except WatchError:
+                    continue
+        raise RuntimeError("Could not restore event sequence safely")
+
+    async def _current_event_id(self) -> int:
+        value = await self._redis.get(self.EVENT_SEQ_KEY)
+        if value is None or int(value) < self._sequence_floor:
+            return await self._recover_event_sequence()
+        self._sequence_floor = int(value)
+        return self._sequence_floor
+
     async def _get_next_event_id(self) -> int:
-        """Get next sequential event ID from Redis"""
-        return await self._redis.incr(self.EVENT_SEQ_KEY)
+        """Do not publish a regressed counter after Redis restarts in service."""
+        if self._sequence_floor == 0:
+            # After an empty startup, another worker may have persisted events
+            # before Redis reset. INCR alone would look like the first event.
+            await self._recover_event_sequence()
+        for _ in range(3):
+            previous = self._sequence_floor
+            seq = await self._redis.incr(self.EVENT_SEQ_KEY)
+            if seq > previous:
+                self._sequence_floor = max(self._sequence_floor, seq)
+                return seq
+            await self._recover_event_sequence()
+        raise RuntimeError("Event sequence keeps regressing")
 
     async def _store_event(
         self, channel: str, data: Dict[str, Any], owner: Optional[str] = None
@@ -522,7 +585,7 @@ class PubSub:
             )
         else:
             # New subscriber - get current event ID as starting point
-            current_id = int(await self._redis.get(self.EVENT_SEQ_KEY) or 0)
+            current_id = await self._current_event_id()
             state = SubscriberState(
                 subscriber_id=subscriber_id,
                 channel=channel,
