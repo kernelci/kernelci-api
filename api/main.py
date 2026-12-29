@@ -1718,10 +1718,9 @@ async def get_nodes_fast(request: Request):
     query_params = await translate_null_query_params(query_params)
 
     try:
-        # Query using the base Node model, regardless of the specific
-        # node type, use asyncio.wait_for with timeout 30 seconds
+        # Leave time to serialize the response before kci-dev's 30s timeout.
         resp = await asyncio.wait_for(
-            db_find_node_nonpaginated(query_params), timeout=15
+            db_find_node_nonpaginated(query_params), timeout=25
         )
         return resp
     except asyncio.TimeoutError as error:
